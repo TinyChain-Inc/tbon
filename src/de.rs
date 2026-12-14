@@ -169,80 +169,44 @@ impl<'a, S: Read + 'a, T: Element + Send> de::ArrayAccess<T> for ArrayAccess<'a,
     type Error = Error;
 
     async fn buffer(&mut self, buffer: &mut [T]) -> Result<usize, Self::Error> {
-        if self.done {
-            return Ok(0);
-        }
-
-        let size = T::SIZE;
-        let mut limit = buffer.len() * size;
-
-        let mut i = 0;
-        let mut escaped = false;
-
-        while i < limit {
-            while i >= self.decoder.remaining() && !self.decoder.source_terminated() {
-                self.decoder.buffer().await?;
-            }
-
-            if i < self.decoder.remaining()
-                && &self.decoder.available()[i..i + 1] == ARRAY_DELIMIT
-                && !escaped
+        let mut read = 0;
+        while !self.done && read < buffer.len() {
+            self.decoder.fill().await?;
+            let mut consumed = 0;
+            for bytes in self
+                .decoder
+                .available()
+                .chunks_exact(T::SIZE)
+                .take(buffer.len() - read)
             {
-                break;
+                if bytes
+                    .iter()
+                    .any(|&byte| byte == ESCAPE[0] || byte == ARRAY_DELIMIT[0])
+                {
+                    break;
+                }
+
+                buffer[read] = T::parse(bytes)?;
+                consumed += T::SIZE;
+                read += 1;
             }
 
-            if i >= self.decoder.remaining() {
-                return Err(Error::unexpected_end());
-            }
-
-            if escaped {
-                escaped = false;
-            } else if self.decoder.available()[i] == ESCAPE[0] {
-                escaped = true;
-                limit += 1;
-            }
-
-            i += 1;
-        }
-
-        let mut escape = false;
-        let mut escaped = BytesMut::with_capacity(i);
-        for byte in &self.decoder.available()[..i] {
-            let as_slice = std::slice::from_ref(byte);
-
-            if escape {
-                escaped.put_u8(*byte);
-                escape = false;
-            } else if as_slice == ESCAPE {
-                escape = true;
+            if consumed != 0 {
+                self.decoder.consume(consumed);
+            } else if let Some(value) = self.decoder.read_array_value::<T>().await? {
+                buffer[read] = value;
+                read += 1;
             } else {
-                escaped.put_u8(*byte);
+                self.done = true;
             }
         }
 
-        self.decoder.consume(i);
-
-        let mut elements = 0;
-
-        for bytes in escaped.chunks(size) {
-            buffer[elements] = T::parse(bytes)?;
-            elements += 1;
+        if !self.done {
+            self.decoder.fill().await?;
+            self.done = self.decoder.maybe_delimiter(ARRAY_DELIMIT).await?;
         }
 
-        while self.decoder.remaining() == 0 {
-            if self.decoder.source_terminated() {
-                return Err(Error::unexpected_end());
-            } else {
-                self.decoder.buffer().await?;
-            }
-        }
-
-        if self.decoder.available().starts_with(ARRAY_DELIMIT) {
-            self.done = true;
-            self.decoder.consume(1);
-        }
-
-        Ok(elements)
+        Ok(read)
     }
 }
 
@@ -327,6 +291,7 @@ pub struct Decoder<R> {
     offset: usize,
     max_depth: usize,
     depth: usize,
+    array: Option<Type>,
 }
 
 impl<R> Decoder<R> {
@@ -338,6 +303,7 @@ impl<R> Decoder<R> {
             offset: 0,
             max_depth,
             depth: 0,
+            array: None,
         }
     }
 
@@ -620,6 +586,46 @@ impl<R: Read> Decoder<R> {
         }
     }
 
+    async fn read_array_value<T: Element>(&mut self) -> Result<Option<T>, Error> {
+        self.fill().await?;
+        if self.available()[0] == ARRAY_DELIMIT[0] {
+            self.consume(1);
+            return Ok(None);
+        }
+
+        if let Some(bytes) = self.available().get(..T::SIZE) {
+            if bytes
+                .iter()
+                .all(|&byte| byte != ARRAY_DELIMIT[0] && byte != ESCAPE[0])
+            {
+                let value = T::parse(bytes)?;
+                self.consume(T::SIZE);
+                return Ok(Some(value));
+            }
+        }
+
+        let mut bytes = [0; 8];
+        for out in &mut bytes[..T::SIZE] {
+            self.fill().await?;
+            let byte = self.available()[0];
+            self.consume(1);
+            *out = match byte {
+                byte if byte == ESCAPE[0] => {
+                    self.fill().await?;
+                    let byte = self.available()[0];
+                    self.consume(1);
+                    byte
+                }
+                byte if byte == ARRAY_DELIMIT[0] => {
+                    return Err(de::Error::custom("incomplete packed array element"));
+                }
+                byte => byte,
+            };
+        }
+
+        T::parse(&bytes[..T::SIZE]).map(Some)
+    }
+
     async fn inspect_array<F>(&mut self, inspect: &mut F) -> Result<(), Error>
     where
         F: for<'a> FnMut(de::Inspection<'a>) -> Result<(), Error> + Send,
@@ -832,6 +838,64 @@ impl<R: Read> de::Decoder for Decoder<R> {
             b'{' => de::Kind::Map,
             _ => de::Kind::Leaf,
         })
+    }
+
+    async fn open_array(&mut self) -> Result<bool, Self::Error> {
+        if self.array.is_some() {
+            return Err(de::Error::custom("a packed array is already open"));
+        }
+
+        if !self.maybe_delimiter(ARRAY_DELIMIT).await? {
+            return Ok(false);
+        }
+
+        self.fill().await?;
+        let dtype = Type::from_u8(self.available()[0])
+            .filter(|dtype| !matches!(dtype, Type::None))
+            .ok_or_else(|| de::Error::custom("invalid packed array type"))?;
+
+        self.consume(1);
+        self.array = Some(dtype);
+        Ok(true)
+    }
+
+    async fn peek_array(&mut self) -> Result<bool, Self::Error> {
+        self.fill().await?;
+        Ok(self.available()[0] == ARRAY_DELIMIT[0])
+    }
+
+    async fn next_array_element<V: Visitor>(
+        &mut self,
+        visitor: V,
+    ) -> Result<Option<V::Value>, Self::Error> {
+        macro_rules! read {
+            ($($dtype:ident: $ty:ty => $visit:ident;)*) => {{
+                match self.array.as_ref() {
+                    $(Some(Type::$dtype) => match self.read_array_value::<$ty>().await? {
+                        Some(value) => visitor.$visit(value).map(Some),
+                        None => {
+                            self.array = None;
+                            Ok(None)
+                        }
+                    },)*
+                    _ => Err(de::Error::custom("no open packed array")),
+                }
+            }};
+        }
+
+        read! {
+            Bool: bool => visit_bool;
+            I8: i8 => visit_i8;
+            I16: i16 => visit_i16;
+            I32: i32 => visit_i32;
+            I64: i64 => visit_i64;
+            U8: u8 => visit_u8;
+            U16: u16 => visit_u16;
+            U32: u32 => visit_u32;
+            U64: u64 => visit_u64;
+            F32: f32 => visit_f32;
+            F64: f64 => visit_f64;
+        }
     }
 
     async fn open_container(

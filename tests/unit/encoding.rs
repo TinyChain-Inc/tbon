@@ -334,3 +334,26 @@ fn string_inputs_and_formatted_values_preserve_wire_bytes() {
 
     assert!(crate::en::Encoder.collect_str(&failed).is_err());
 }
+
+#[test]
+fn packed_array_error_terminates_and_releases_source() {
+    block_on(async {
+        let chunks = stream::iter([
+            Ok(vec![4u64]),
+            Err(destream::en::Error::custom("array source failed")),
+        ])
+        .chain(stream::pending());
+
+        let (source, lease) = retained(chunks);
+        let mut encoded = crate::en::Encoder.try_encode_array_u64(source).unwrap();
+        assert!(encoded.try_next().await.unwrap().is_some());
+        assert!(encoded.try_next().await.unwrap().is_some());
+        assert_eq!(
+            encoded.try_next().await.unwrap_err().to_string(),
+            "array source failed"
+        );
+
+        assert!(lease.upgrade().is_none());
+        assert!(encoded.try_next().await.unwrap().is_none());
+    });
+}
