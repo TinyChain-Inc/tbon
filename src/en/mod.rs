@@ -4,10 +4,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use destream::{en, IntoStream};
-use futures::future;
 use futures::stream::{Stream, StreamExt};
 use num_traits::ToPrimitive;
 use uuid::Uuid;
@@ -204,6 +204,35 @@ impl fmt::Write for Escaped<'_> {
     }
 }
 
+macro_rules! packed_arrays {
+    ($($ty:ty: $method:ident => $dtype:ident;)*) => {$(
+        fn $method<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
+        where
+            T: IntoIterator<Item = $ty> + Send + Unpin + 'en,
+            S: Stream<Item = Result<T, Self::Error>> + Send + Unpin + 'en,
+            T::IntoIter: Send + Unpin + 'en,
+        {
+            Ok(encode_array(Type::$dtype, chunks))
+        }
+    )*};
+}
+
+macro_rules! packed_pairs {
+    ($($ty:ty: $method:ident => $dtype:ident;)*) => {$(
+        fn $method<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
+        where
+            T: IntoIterator<Item = [$ty; 2]> + Send + Unpin + 'en,
+            S: Stream<Item = Result<T, Self::Error>> + Send + Unpin + 'en,
+            T::IntoIter: Send + Unpin + 'en,
+        {
+            Ok(encode_array(
+                Type::$dtype,
+                chunks.map(|chunk| chunk.map(|pairs| pairs.into_iter().flatten())),
+            ))
+        }
+    )*};
+}
+
 impl<'en> en::Encoder<'en> for Encoder {
     type Ok = ByteStream<'en>;
     type Error = Error;
@@ -227,7 +256,29 @@ impl<'en> en::Encoder<'en> for Encoder {
 
     #[inline]
     fn encode_bytes<B: Into<Bytes>>(self, bytes: B) -> Result<Self::Ok, Self::Error> {
-        self.collect_bytes(bytes.into())
+        const CHUNK_BYTES: usize = 8 * 1024;
+
+        let mut bytes = bytes.into();
+        let chunks = futures::stream::iter(std::iter::from_fn(move || {
+            if bytes.is_empty() {
+                return None;
+            }
+
+            let chunk = bytes.split_to(bytes.len().min(CHUNK_BYTES));
+            let Some(first_escape) = chunk.iter().copied().position(needs_array_escape) else {
+                return Some(Ok(chunk));
+            };
+
+            let mut escaped = Vec::with_capacity(chunk.len() * 2);
+            escaped.extend_from_slice(&chunk[..first_escape]);
+            for &byte in &chunk[first_escape..] {
+                push_array_byte(&mut escaped, byte);
+            }
+
+            Some(Ok(Bytes::from(escaped)))
+        }));
+
+        Ok(array_stream(Type::U8, chunks))
     }
 
     #[inline]
@@ -279,106 +330,25 @@ impl<'en> en::Encoder<'en> for Encoder {
         self.encode_type(&Type::F64, &v.to_be_bytes())
     }
 
-    fn encode_array_bool<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = bool> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::Bool, chunks))
+    packed_arrays! {
+        bool: try_encode_array_bool => Bool;
+        i8: try_encode_array_i8 => I8;
+        i16: try_encode_array_i16 => I16;
+        i32: try_encode_array_i32 => I32;
+        i64: try_encode_array_i64 => I64;
+        u8: try_encode_array_u8 => U8;
+        u16: try_encode_array_u16 => U16;
+        u32: try_encode_array_u32 => U32;
+        u64: try_encode_array_u64 => U64;
+        f32: try_encode_array_f32 => F32;
+        f64: try_encode_array_f64 => F64;
     }
 
-    fn encode_array_i8<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = i8> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::I8, chunks))
+    packed_pairs! {
+        f32: try_encode_array_f32_pairs => F32;
+        f64: try_encode_array_f64_pairs => F64;
     }
 
-    fn encode_array_i16<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = i16> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::I16, chunks))
-    }
-
-    fn encode_array_i32<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = i32> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::I32, chunks))
-    }
-
-    fn encode_array_i64<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = i64> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::I64, chunks))
-    }
-
-    fn encode_array_u8<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = u8> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::U8, chunks))
-    }
-
-    fn encode_array_u16<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = u16> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::U16, chunks))
-    }
-
-    fn encode_array_u32<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = u32> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::U32, chunks))
-    }
-
-    fn encode_array_u64<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = u64> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::U64, chunks))
-    }
-
-    fn encode_array_f32<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = f32> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::F32, chunks))
-    }
-
-    fn encode_array_f64<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = f64> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en,
-    {
-        Ok(encode_array(Type::F64, chunks))
-    }
-
-    #[inline]
     fn encode_str<S: AsRef<str> + Send + 'en>(self, v: S) -> Result<Self::Ok, Self::Error> {
         let value = v.as_ref();
         let mut chunk = BytesMut::with_capacity(value.len() + 2);
@@ -472,12 +442,7 @@ impl<'en> en::Encoder<'en> for Encoder {
         array.push(u8::dtype().to_u8().expect("type bit"));
 
         for byte in bytes {
-            let as_slice = std::slice::from_ref(&byte);
-            if as_slice == ARRAY_DELIMIT || as_slice == ESCAPE {
-                array.extend_from_slice(ESCAPE);
-            }
-
-            array.put_u8(byte);
+            push_array_byte(&mut array, byte);
         }
 
         array.extend_from_slice(ARRAY_DELIMIT);
@@ -567,35 +532,64 @@ fn encode_array<'en, const SIZE: usize, E, T, S>(dtype: Type, chunks: S) -> Byte
 where
     E: IntoBytes<SIZE>,
     T: IntoIterator<Item = E>,
-    S: Stream<Item = T> + Send + Unpin + 'en,
+    S: Stream<Item = Result<T, Error>> + Send + Unpin + 'en,
 {
-    let mut start = BytesMut::with_capacity(2);
-    start.extend_from_slice(ARRAY_DELIMIT);
-    start.put_u8(dtype.to_u8().expect("type bit"));
-
-    let start = futures::stream::once(future::ready(Ok(Bytes::from(start))));
-    let end = delimiter(ARRAY_DELIMIT);
-
     let contents = chunks.map(|chunk| {
         let mut encoded = BytesMut::new();
 
-        for b in chunk.into_iter() {
+        for b in chunk? {
             for byte in b.into_bytes() {
-                let as_slice = std::slice::from_ref(&byte);
-                if as_slice == ARRAY_DELIMIT || as_slice == ESCAPE {
-                    encoded.extend_from_slice(ESCAPE);
-                }
-
-                encoded.put_u8(byte);
+                push_array_byte(&mut encoded, byte);
             }
         }
 
         Ok(encoded.into())
     });
 
-    let encoded: ByteStream =
-        futures::future::Either::Right(Box::pin(start.chain(contents).chain(end)));
-    encoded
+    array_stream(dtype, contents)
+}
+
+fn array_stream<'en>(
+    dtype: Type,
+    contents: impl Stream<Item = Result<Bytes, Error>> + Send + Unpin + 'en,
+) -> ByteStream<'en> {
+    let header = Bytes::copy_from_slice(&[ARRAY_DELIMIT[0], dtype.to_u8().expect("type bit")]);
+    futures::future::Either::Right(Box::pin(ArrayStream(Some(
+        ready_chunk(header)
+            .chain(contents)
+            .chain(delimiter(ARRAY_DELIMIT)),
+    ))))
+}
+
+struct ArrayStream<S>(Option<S>);
+
+impl<S: Stream<Item = Result<Bytes, Error>> + Unpin> Stream for ArrayStream<S> {
+    type Item = Result<Bytes, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(source) = &mut self.0 else {
+            return Poll::Ready(None);
+        };
+
+        let item = Pin::new(source).poll_next(cx);
+        if matches!(item, Poll::Ready(None | Some(Err(_)))) {
+            self.0 = None;
+        }
+
+        item
+    }
+}
+
+fn needs_array_escape(byte: u8) -> bool {
+    byte == ARRAY_DELIMIT[0] || byte == ESCAPE[0]
+}
+
+fn push_array_byte(buffer: &mut impl BufMut, byte: u8) {
+    if needs_array_escape(byte) {
+        buffer.put_u8(ESCAPE[0]);
+    }
+
+    buffer.put_u8(byte);
 }
 
 fn ready_chunk<'en>(chunk: Bytes) -> ByteStream<'en> {

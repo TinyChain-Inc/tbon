@@ -603,7 +603,30 @@ mod tests {
 
     #[tokio::test]
     async fn test_bytes() {
-        run_test(Bytes::from(vec![1, 2, 3])).await;
+        use destream::en::Encoder as _;
+
+        let mut boundary = vec![1; 2 * 8192 + 1];
+        boundary[8191] = ARRAY_DELIMIT[0];
+        boundary[8192] = ESCAPE[0];
+        for bytes in [
+            Bytes::new(),
+            Bytes::from_static(&[1, 2, 3]),
+            Bytes::from(boundary),
+            Bytes::from(vec![ESCAPE[0]; 16385]),
+        ] {
+            let expected = super::en::Encoder
+                .collect_bytes(bytes.iter().copied())
+                .unwrap()
+                .try_fold(Vec::new(), |mut encoded, chunk| async move {
+                    encoded.extend_from_slice(&chunk);
+                    Ok(encoded)
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(encode_to_vec(bytes.clone()).await, expected);
+            run_test(bytes).await;
+        }
     }
 
     #[tokio::test]
